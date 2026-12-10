@@ -138,11 +138,12 @@ def detect_grid_lines(
     valid_mask: np.ndarray,
     force_grid: bool = False,
 ) -> tuple[bool, np.ndarray]:
-    """Detect thin, spanning horizontal/vertical printed bed grid lines.
+    """Detect thin, spanning printed bed grid lines (solid or dashed, even if slightly tilted).
 
-    Returns (is_grid_detected, grid_mask_uint8) where grid_mask_uint8 has 255 on
-    thin grid line pixels. Requires multiple horizontal AND vertical spanning lines
-    (unless force_grid=True) so a single straight purge line is never masked out.
+    Uses morphological top-hat/black-hat to isolate thin markings (<=4px wide) and
+    probabilistic Hough lines with dash-bridging gap tolerance so dashed grids
+    (e.g. Prusa smooth PEI) and slightly skewed hand-drawn ROIs are suppressed
+    without masking solid 3D prints or single purge lines.
     """
     h, w = L_corr.shape
     grid_mask = np.zeros((h, w), dtype=np.uint8)
@@ -152,49 +153,82 @@ def detect_grid_lines(
 
     # Shift L_corr to uint8-friendly range for morphological top-hat / black-hat
     L_u8 = np.clip(L_corr + 128.0, 0, 255).astype(np.uint8)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     tophat = cv2.morphologyEx(L_u8, cv2.MORPH_TOPHAT, kernel).astype(np.float32)
     blackhat = cv2.morphologyEx(L_u8, cv2.MORPH_BLACKHAT, kernel).astype(np.float32)
     thin = np.maximum(tophat, blackhat)
     thin[~valid] = 0.0
 
     med, mad = _robust_mad(thin[valid])
-    thresh = max(8.0, med + 3.2 * mad)
-    thin_bin = (thin > thresh).astype(np.uint8)
+    thresh = max(6.0, med + 2.8 * mad)
+    thin_bin = (thin > thresh).astype(np.uint8) * 255
 
-    # Compute row and column occupancy ratios relative to valid pixels
-    valid_u8 = valid.astype(np.float32)
-    row_valid = valid_u8.sum(axis=1)
-    col_valid = valid_u8.sum(axis=0)
+    # Detect spanning straight lines (bridging gaps in dashed grid lines)
+    min_len = int(min(h, w) * 0.28)
+    max_gap = int(min(h, w) * 0.07)
+    lines = cv2.HoughLinesP(
+        thin_bin,
+        rho=1.0,
+        theta=np.pi / 180.0,
+        threshold=45,
+        minLineLength=min_len,
+        maxLineGap=max_gap,
+    )
 
-    row_occ = np.divide(thin_bin.sum(axis=1), np.maximum(row_valid, 1.0))
-    col_occ = np.divide(thin_bin.sum(axis=0), np.maximum(col_valid, 1.0))
+    if lines is None or len(lines) == 0:
+        return False, grid_mask
 
-    occ_threshold = 0.30 if force_grid else 0.35
-    min_valid_span = 0.25 * w
+    # Classify each line as roughly horizontal (within +-22 deg) or vertical (within +-22 deg)
+    # and cluster by perpendicular offset to count distinct grid lines.
+    h_offsets: list[float] = []
+    v_offsets: list[float] = []
+    accepted_lines: list[tuple[int, int, int, int]] = []
 
-    h_rows = np.where((row_occ >= occ_threshold) & (row_valid >= min_valid_span))[0]
-    v_cols = np.where((col_occ >= occ_threshold) & (col_valid >= min_valid_span))[0]
+    for line in lines[:, 0, :]:
+        x1, y1, x2, y2 = (int(line[0]), int(line[1]), int(line[2]), int(line[3]))
+        dx = float(x2 - x1)
+        dy = float(y2 - y1)
+        angle = abs(float(np.degrees(np.arctan2(dy, dx))))  # 0..180
+        # Normalize angle to [0, 90]
+        if angle > 90.0:
+            angle = 180.0 - angle
 
-    h_clusters = _count_clusters(h_rows, min_gap=10)
-    v_clusters = _count_clusters(v_cols, min_gap=10)
+        if angle <= 22.0:
+            h_offsets.append(0.5 * (y1 + y2))
+            accepted_lines.append((x1, y1, x2, y2))
+        elif angle >= 68.0:
+            v_offsets.append(0.5 * (x1 + x2))
+            accepted_lines.append((x1, y1, x2, y2))
 
-    is_grid = (h_clusters >= 2 and v_clusters >= 2) or (
-        force_grid and (h_clusters >= 1 or v_clusters >= 1)
+    h_clusters = _count_clusters(np.sort(np.array(h_offsets, dtype=np.float32)), min_gap=18)
+    v_clusters = _count_clusters(np.sort(np.array(v_offsets, dtype=np.float32)), min_gap=18)
+
+    # Require multiple distinct grid lines (either >=1 H & >=1 V, or >=2 parallel in same axis)
+    # so a single straight purge line is never classified as a grid.
+    is_grid = (
+        (h_clusters >= 1 and v_clusters >= 1)
+        or (h_clusters >= 2 and v_clusters >= 2)
+        or (h_clusters >= 3 or v_clusters >= 3)
+        or (force_grid and len(accepted_lines) >= 1)
     )
     if not is_grid:
         return False, grid_mask
 
     line_band = np.zeros((h, w), dtype=np.uint8)
-    for r in h_rows:
-        r0, r1 = max(0, r - 2), min(h, r + 3)
-        line_band[r0:r1, :] = 255
-    for c in v_cols:
-        c0, c1 = max(0, c - 2), min(w, c + 3)
-        line_band[:, c0:c1] = 255
+    for x1, y1, x2, y2 in accepted_lines:
+        # Extend line slightly along its direction to cover full dashed span
+        dx = float(x2 - x1)
+        dy = float(y2 - y1)
+        length = max(float(np.hypot(dx, dy)), 1.0)
+        ux, uy = dx / length, dy / length
+        ex1 = int(round(x1 - ux * 24.0))
+        ey1 = int(round(y1 - uy * 24.0))
+        ex2 = int(round(x2 + ux * 24.0))
+        ey2 = int(round(y2 + uy * 24.0))
+        cv2.line(line_band, (ex1, ey1), (ex2, ey2), 255, thickness=9)
 
-    # Only mask pixels that actually have thin-line response inside those bands
-    dilated_thin = cv2.dilate(thin_bin * 255, np.ones((3, 3), np.uint8), iterations=1)
+    # Mask only thin-feature pixels inside the detected grid bands (solid prints stay unmasked)
+    dilated_thin = cv2.dilate(thin_bin, np.ones((5, 5), np.uint8), iterations=1)
     grid_mask = cv2.bitwise_and(line_band, dilated_thin)
     return True, grid_mask
 

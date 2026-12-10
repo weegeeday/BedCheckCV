@@ -52,6 +52,27 @@ def test_clear_gridded_bed_uneven_lighting(detector: BedCheckDetector) -> None:
     assert res.debug.detected_bed_type == "grid"
 
 
+def test_clear_tilted_dashed_grid_bed(detector: BedCheckDetector) -> None:
+    import cv2
+
+    # Simulate a Prusa-style dashed grid with slightly skewed ROI
+    img = make_smooth_bed(base_bgr=(65, 78, 72), lighting_gradient=45.0)
+    h, w = img.shape[:2]
+    for y in range(120, h, 140):
+        for x in range(0, w, 18):
+            cv2.line(img, (x, y), (min(w - 1, x + 9), y), (145, 155, 145), 2, cv2.LINE_AA)
+    for x in range(120, w, 140):
+        for y in range(0, h, 18):
+            cv2.line(img, (x, y), (x, min(h - 1, y + 9)), (145, 155, 145), 2, cv2.LINE_AA)
+
+    # Slightly skewed hand-drawn ROI
+    skewed_roi = [[0.06, 0.04], [0.94, 0.08], [0.96, 0.94], [0.02, 0.92]]
+    res = detector.check(img, roi=skewed_roi, bed_type="auto", debug=True)
+    assert res.is_clear is True
+    assert res.debug is not None
+    assert res.debug.detected_bed_type == "grid"
+
+
 def test_colored_print_on_smooth_bed(detector: BedCheckDetector) -> None:
     img = add_colored_print(make_smooth_bed(), color_bgr=(30, 140, 240))
     res = detector.check(img, roi=FULL_ROI)
