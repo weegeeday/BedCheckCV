@@ -97,6 +97,7 @@ curl -X POST http://localhost:8000/check \
 | `sensitivity` | float (`0.0–1.0`) | `0.5` | Higher = detects smaller/subtler debris; lower = more tolerant. |
 | `bed_type` | `auto` \| `smooth` \| `textured` \| `grid` | `auto` | Bed surface hint. |
 | `exclusion_zones` | list of polygons | `null` | Normalized polygons (`0.0–1.0`) to ignore (toolhead, clips, etc.). |
+| `reference_image` / `reference_image_base64` | file / string | `null` | Optional empty-bed reference for lighting-invariant comparison on marked/scratched beds. |
 | `debug` | bool | `false` | Include diagnostic sub-scores and annotated base64 JPEG overlay. |
 
 #### Response

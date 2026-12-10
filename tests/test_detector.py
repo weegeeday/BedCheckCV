@@ -256,3 +256,52 @@ def test_debug_overlay_decodes_to_valid_image(detector: BedCheckDetector) -> Non
     assert decoded is not None
     assert decoded.shape == (512, 512, 3)
 
+
+def test_specular_glare_ignored_and_object_in_glare_rescued(detector: BedCheckDetector) -> None:
+    import cv2
+    import numpy as np
+
+    bed = make_smooth_bed(base_bgr=(25, 28, 28), lighting_gradient=15.0)
+    # Add a strong localized specular glare band across the bottom 35% of the bed
+    glare_bed = bed.astype(np.float32)
+    yy = np.linspace(0.0, 1.0, bed.shape[0], dtype=np.float32)[:, None]
+    glare_band = np.clip((yy - 0.62) / 0.18, 0.0, 1.0) * 55.0
+    glare_bed += glare_band[:, :, None]
+    glare_bed_u8 = np.clip(glare_bed, 0, 255).astype(np.uint8)
+
+    res_clear = detector.check(glare_bed_u8, roi=FULL_ROI, sensitivity=0.55)
+    assert res_clear.is_clear is True
+
+    # Place a small crisp print inside the glare zone and ensure it is rescued
+    with_clip = add_colored_print(
+        glare_bed_u8, center=(440, 540), size=(32, 32), color_bgr=(190, 190, 195)
+    )
+    res_obs = detector.check(with_clip, roi=FULL_ROI, sensitivity=0.55)
+    assert res_obs.is_clear is False
+    assert len(res_obs.obstructions) >= 1
+
+
+def test_reference_mode_handles_markings_brightness_and_jitter(detector: BedCheckDetector) -> None:
+    import cv2
+    import numpy as np
+
+    # Bed with permanent bright silkscreen markings
+    ref_bed = make_smooth_bed(base_bgr=(35, 38, 38), lighting_gradient=20.0)
+    cv2.putText(ref_bed, "PRINT AREA", (60, 560), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (230, 230, 230), 2)
+    cv2.line(ref_bed, (40, 520), (600, 520), (220, 220, 220), 2)
+
+    # Clear bed under +30% brightness + 1px camera shift
+    cur_clear = np.clip(ref_bed.astype(np.float32) * 1.3 + 20.0, 0, 255).astype(np.uint8)
+    M_shift = np.float32([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]])
+    cur_clear = cv2.warpAffine(cur_clear, M_shift, (ref_bed.shape[1], ref_bed.shape[0]))
+    res_clear = detector.check(cur_clear, roi=FULL_ROI, reference_image=ref_bed, debug=True)
+    assert res_clear.is_clear is True
+    assert res_clear.debug is not None
+    assert res_clear.debug.detected_bed_type == "reference"
+
+    # With an actual print added
+    cur_obs = add_colored_print(cur_clear, center=(320, 320), size=(70, 70), color_bgr=(40, 180, 90))
+    res_obs = detector.check(cur_obs, roi=FULL_ROI, reference_image=ref_bed)
+    assert res_obs.is_clear is False
+    assert len(res_obs.obstructions) >= 1
+

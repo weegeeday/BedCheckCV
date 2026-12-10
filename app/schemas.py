@@ -76,6 +76,13 @@ class BedCheckJsonRequest(BedCheckParams):
         min_length=1,
         description="Base64-encoded image (raw base64 or data URI like data:image/jpeg;base64,...).",
     )
+    reference_image_base64: str | None = Field(
+        default=None,
+        description=(
+            "Optional base64-encoded empty-bed reference image for lighting-invariant "
+            "comparison on beds with permanent silkscreen markings/logos."
+        ),
+    )
 
 
 class ObstructionItem(BaseModel):

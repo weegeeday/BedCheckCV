@@ -20,6 +20,7 @@ from app.cv.signals import (
     classify_bed_type,
     compute_color_anomaly,
     compute_edge_anomaly,
+    compute_reference_anomaly,
     compute_texture_anomaly,
     normalize_lab_illumination,
 )
@@ -76,6 +77,7 @@ class BedCheckDetector:
         bed_type: str = "auto",
         exclusion_zones: Sequence[Sequence[Sequence[float]]] | None = None,
         debug: bool = False,
+        reference_image: np.ndarray | None = None,
     ) -> BedCheckResult:
         """Analyze a printer bed image and determine if the bed is clear."""
         t0 = time.perf_counter()
@@ -95,7 +97,7 @@ class BedCheckDetector:
             image_shape=(img_h, img_w),
             homography=M,
             canonical_size=self.canonical_size,
-            border_margin=8,
+            border_margin=14,
         )
         valid_pixels = int((valid_mask > 0).sum())
         if valid_pixels < 100:
@@ -105,22 +107,33 @@ class BedCheckDetector:
         norm_bed = normalize_lab_illumination(warped, valid_mask)
 
         # 4. Classify bed surface type & detect printed grid lines if applicable
-        resolved_bed_type, grid_mask = classify_bed_type(
-            norm_bed.L_corr, valid_mask, requested_bed_type=bed_type
-        )
-
-        # 5. Extract complementary pure-OpenCV anomaly signals
-        color_map = compute_color_anomaly(norm_bed, valid_mask, resolved_bed_type, grid_mask)
-        edge_map = compute_edge_anomaly(norm_bed, valid_mask, resolved_bed_type, grid_mask)
-        texture_map = compute_texture_anomaly(norm_bed, valid_mask, resolved_bed_type, grid_mask)
-
-        # 6. Fuse signals (weighted sum + max-boost so strong single-cue objects aren't diluted)
-        if resolved_bed_type == "smooth":
+        if reference_image is not None:
+            if reference_image.size == 0 or reference_image.ndim != 3:
+                raise ValueError("reference_image must be a valid non-empty 3-channel BGR image.")
+            ref_warped, _, _ = warp_roi(reference_image, roi, canonical_size=self.canonical_size)
+            norm_ref = normalize_lab_illumination(ref_warped, valid_mask)
+            resolved_bed_type = "reference"
+            color_map, edge_map, texture_map = compute_reference_anomaly(
+                norm_bed, norm_ref, valid_mask
+            )
             w_c, w_e, w_t = 0.45, 0.35, 0.20
-        elif resolved_bed_type == "textured":
-            w_c, w_e, w_t = 0.45, 0.30, 0.25
-        else:  # grid
-            w_c, w_e, w_t = 0.50, 0.25, 0.25
+        else:
+            resolved_bed_type, grid_mask = classify_bed_type(
+                norm_bed.L_corr, valid_mask, requested_bed_type=bed_type
+            )
+
+            # 5. Extract complementary pure-OpenCV anomaly signals
+            color_map = compute_color_anomaly(norm_bed, valid_mask, resolved_bed_type, grid_mask)
+            edge_map = compute_edge_anomaly(norm_bed, valid_mask, resolved_bed_type, grid_mask)
+            texture_map = compute_texture_anomaly(norm_bed, valid_mask, resolved_bed_type, grid_mask)
+
+            # 6. Fuse signals (weighted sum + max-boost so strong single-cue objects aren't diluted)
+            if resolved_bed_type == "smooth":
+                w_c, w_e, w_t = 0.45, 0.35, 0.20
+            elif resolved_bed_type == "textured":
+                w_c, w_e, w_t = 0.45, 0.30, 0.25
+            else:  # grid
+                w_c, w_e, w_t = 0.50, 0.25, 0.25
 
         weighted = w_c * color_map + w_e * edge_map + w_t * texture_map
         max_signal = np.maximum(np.maximum(color_map, edge_map), texture_map)
@@ -128,11 +141,11 @@ class BedCheckDetector:
         fused[valid_mask == 0] = 0.0
 
         # 7. Sensitivity-scaled thresholding & morphological cleanup
-        # sensitivity=0.0 -> strict/relaxed (high threshold 0.48, min_area 110 px)
-        # sensitivity=0.5 -> balanced (threshold 0.30, min_area 45 px)
-        # sensitivity=1.0 -> very sensitive (threshold 0.16, min_area 18 px)
+        # sensitivity=0.0 -> relaxed (high threshold 0.48, min_area 420 px)
+        # sensitivity=0.5 -> balanced (threshold 0.30, min_area 232 px ~0.1% of bed)
+        # sensitivity=1.0 -> very sensitive (threshold 0.16, min_area 45 px)
         threshold = float(0.48 - 0.32 * sensitivity)
-        min_area_px = int(round(110 - 92 * sensitivity))
+        min_area_px = int(round(420 - 375 * sensitivity))
 
         binary = (fused >= threshold).astype(np.uint8) * 255
 
@@ -147,6 +160,32 @@ class BedCheckDetector:
         contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         obstructions: list[DetectedObstruction] = []
 
+        def _append_contour(sub_cnt: np.ndarray) -> None:
+            sx, sy, sbw, sbh = cv2.boundingRect(sub_cnt)
+            s_area = float(cv2.contourArea(sub_cnt))
+            if s_area < min_area_px:
+                return
+            s_mask = np.zeros((sbh, sbw), dtype=np.uint8)
+            cv2.drawContours(
+                s_mask, [sub_cnt - np.array([sx, sy], dtype=np.int32)], -1, 255, thickness=-1
+            )
+            roi_f = fused[sy : sy + sbh, sx : sx + sbw]
+            m_score = float(roi_f[s_mask > 0].mean()) if np.any(s_mask > 0) else 0.0
+            p_score = float(roi_f[s_mask > 0].max()) if np.any(s_mask > 0) else 0.0
+            if m_score < threshold * 0.85:
+                return
+            r_score = float(np.clip(0.5 * m_score + 0.5 * p_score, 0.0, 1.0))
+            a_ratio = s_area / float(valid_pixels)
+            b_norm = project_bbox_to_normalized_image((sx, sy, sbw, sbh), M_inv, img_w, img_h)
+            obstructions.append(
+                DetectedObstruction(
+                    bbox_normalized=b_norm,
+                    bbox_warped=[int(sx), int(sy), int(sbw), int(sbh)],
+                    area_ratio=round(a_ratio, 6),
+                    score=round(r_score, 4),
+                )
+            )
+
         for cnt in contours:
             area = float(cv2.contourArea(cnt))
             if area < min_area_px:
@@ -157,23 +196,48 @@ class BedCheckDetector:
             cv2.drawContours(cnt_mask, [cnt - [x, y]], -1, 255, thickness=-1)
             roi_fused = fused[y : y + bh, x : x + bw]
             mean_score = float(roi_fused[cnt_mask > 0].mean()) if np.any(cnt_mask > 0) else 0.0
-            peak_score = float(roi_fused[cnt_mask > 0].max()) if np.any(cnt_mask > 0) else 0.0
 
             if mean_score < threshold * 0.85:
                 continue
 
-            region_score = float(np.clip(0.5 * mean_score + 0.5 * peak_score, 0.0, 1.0))
-            area_ratio = area / float(valid_pixels)
-            bbox_norm = project_bbox_to_normalized_image((x, y, bw, bh), M_inv, img_w, img_h)
+            # Reject soft illumination/specular glare blobs in reference-free mode,
+            # while rescuing any real physical objects swallowed inside a glare blob.
+            if reference_image is None:
+                pad = 6
+                y0, y1 = max(0, y - pad), min(self.canonical_size, y + bh + pad)
+                x0, x1 = max(0, x - pad), min(self.canonical_size, x + bw + pad)
+                local_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+                offset = np.array([x0, y0], dtype=np.int32)
+                cv2.drawContours(local_mask, [cnt - offset], -1, 255, thickness=-1)
+                k = np.ones((11, 11), np.uint8)
+                dil = cv2.dilate(local_mask, k, iterations=1)
+                e_patch = edge_map[y0:y1, x0:x1]
+                t_patch = texture_map[y0:y1, x0:x1]
+                if np.any(dil > 0):
+                    if area <= 150.0:
+                        e_max = float(e_patch[dil > 0].max())
+                        t_max = float(t_patch[dil > 0].max())
+                        if e_max < 0.15 and t_max < 0.25:
+                            continue
+                    else:
+                        ero = cv2.erode(local_mask, k, iterations=1)
+                        boundary = cv2.subtract(dil, ero)
+                        check_region = boundary if np.any(boundary > 0) else dil
+                        support = (e_patch[check_region > 0] >= 0.12) | (
+                            t_patch[check_region > 0] >= 0.32
+                        )
+                        if float(support.mean()) < 0.14:
+                            inner = (((e_patch >= 0.25) | (t_patch >= 0.38)).astype(np.uint8)) * 255
+                            inner = cv2.dilate(inner, np.ones((7, 7), np.uint8), iterations=1)
+                            inner = cv2.bitwise_and(inner, local_mask)
+                            sub_cnts, _ = cv2.findContours(
+                                inner, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                            )
+                            for sc in sub_cnts:
+                                _append_contour(sc + offset)
+                            continue
 
-            obstructions.append(
-                DetectedObstruction(
-                    bbox_normalized=bbox_norm,
-                    bbox_warped=[int(x), int(y), int(bw), int(bh)],
-                    area_ratio=round(area_ratio, 6),
-                    score=round(region_score, 4),
-                )
-            )
+            _append_contour(cnt)
 
         # Sort largest/strongest obstructions first
         obstructions.sort(key=lambda o: (o.score * np.sqrt(max(o.area_ratio, 1e-6))), reverse=True)

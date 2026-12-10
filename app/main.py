@@ -138,6 +138,11 @@ async def check_bed(request: Request) -> BedCheckResponse:
             ) from exc
 
         image = _decode_base64_image(req_model.image_base64)
+        reference_image = (
+            _decode_base64_image(req_model.reference_image_base64)
+            if req_model.reference_image_base64
+            else None
+        )
         params: BedCheckParams = req_model
 
     elif "multipart/form-data" in content_type:
@@ -150,6 +155,13 @@ async def check_bed(request: Request) -> BedCheckResponse:
             )
         raw_bytes = await image_field.read()
         image = _decode_image_bytes(raw_bytes)
+
+        ref_field = form.get("reference_image")
+        reference_image = None
+        if isinstance(ref_field, UploadFile):
+            ref_bytes = await ref_field.read()
+            if ref_bytes:
+                reference_image = _decode_image_bytes(ref_bytes)
 
         roi_raw = form.get("roi")
         if not isinstance(roi_raw, str) or not roi_raw.strip():
@@ -221,6 +233,7 @@ async def check_bed(request: Request) -> BedCheckResponse:
             bed_type=params.bed_type,
             exclusion_zones=params.exclusion_zones,
             debug=params.debug,
+            reference_image=reference_image,
         )
     except ValueError as exc:
         raise HTTPException(
