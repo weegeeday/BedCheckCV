@@ -15,6 +15,22 @@ Reference-free 3D printer bed-clear detection API built with **pure OpenCV** and
 
 ## Quick Start
 
+### Single-Line Installer (Docker)
+
+Pulls the multi-arch (`amd64` / `arm64`) container from GitHub Container Registry and starts it on port `8000` (with health verification):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/weegeeday/BedCheckCV/main/install-debian-docker.sh | bash
+```
+
+Or run the published container directly with Docker:
+
+```bash
+docker run -d --name bedcheck-cv --restart unless-stopped -p 8000:8000 ghcr.io/weegeeday/bedcheckcv:latest
+```
+
+Optional installer overrides: `PORT=8080`, `CONTAINER_NAME=bedcheck-cv`, `IMAGE_NAME=ghcr.io/weegeeday/bedcheckcv:latest`, `BUILD_FROM_SOURCE=1`.
+
 ### Local (Python 3.11+)
 
 ```bash
@@ -28,29 +44,12 @@ pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-### Docker
+### Build Docker Image Locally
 
 ```bash
 docker build -t bedcheck-cv .
-docker run -p 8000:8000 bedcheck-cv
+docker run -d --name bedcheck-cv --restart unless-stopped -p 8000:8000 bedcheck-cv
 ```
-
-### Debian Container (with Docker Installed)
-
-Run directly inside a cloned repo or one-liner on any Debian container/host with Docker installed:
-
-```bash
-chmod +x install-debian-docker.sh
-./install-debian-docker.sh
-```
-
-Or install directly from GitHub:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/weegeeday/BedCheckCV/main/install-debian-docker.sh | bash
-```
-
-Optional environment overrides: `PORT=8080`, `INSTALL_DIR=/opt/BedCheckCV`, `CONTAINER_NAME=bedcheck-cv`, `IMAGE_NAME=bedcheck-cv:latest`, `BRANCH=main`.
 
 ## API Reference
 

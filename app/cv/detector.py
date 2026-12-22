@@ -200,42 +200,41 @@ class BedCheckDetector:
             if mean_score < threshold * 0.85:
                 continue
 
-            # Reject soft illumination/specular glare blobs in reference-free mode,
+            # Reject soft illumination/specular glare blobs in both modes,
             # while rescuing any real physical objects swallowed inside a glare blob.
-            if reference_image is None:
-                pad = 6
-                y0, y1 = max(0, y - pad), min(self.canonical_size, y + bh + pad)
-                x0, x1 = max(0, x - pad), min(self.canonical_size, x + bw + pad)
-                local_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-                offset = np.array([x0, y0], dtype=np.int32)
-                cv2.drawContours(local_mask, [cnt - offset], -1, 255, thickness=-1)
-                k = np.ones((11, 11), np.uint8)
-                dil = cv2.dilate(local_mask, k, iterations=1)
-                e_patch = edge_map[y0:y1, x0:x1]
-                t_patch = texture_map[y0:y1, x0:x1]
-                if np.any(dil > 0):
-                    if area <= 150.0:
-                        e_max = float(e_patch[dil > 0].max())
-                        t_max = float(t_patch[dil > 0].max())
-                        if e_max < 0.15 and t_max < 0.25:
-                            continue
-                    else:
-                        ero = cv2.erode(local_mask, k, iterations=1)
-                        boundary = cv2.subtract(dil, ero)
-                        check_region = boundary if np.any(boundary > 0) else dil
-                        support = (e_patch[check_region > 0] >= 0.12) | (
-                            t_patch[check_region > 0] >= 0.32
+            pad = 6
+            y0, y1 = max(0, y - pad), min(self.canonical_size, y + bh + pad)
+            x0, x1 = max(0, x - pad), min(self.canonical_size, x + bw + pad)
+            local_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+            offset = np.array([x0, y0], dtype=np.int32)
+            cv2.drawContours(local_mask, [cnt - offset], -1, 255, thickness=-1)
+            k = np.ones((11, 11), np.uint8)
+            dil = cv2.dilate(local_mask, k, iterations=1)
+            e_patch = edge_map[y0:y1, x0:x1]
+            t_patch = texture_map[y0:y1, x0:x1]
+            if np.any(dil > 0):
+                if area <= 150.0:
+                    e_max = float(e_patch[dil > 0].max())
+                    t_max = float(t_patch[dil > 0].max())
+                    if e_max < 0.15 and t_max < 0.25:
+                        continue
+                else:
+                    ero = cv2.erode(local_mask, k, iterations=1)
+                    boundary = cv2.subtract(dil, ero)
+                    check_region = boundary if np.any(boundary > 0) else dil
+                    support = (e_patch[check_region > 0] >= 0.12) | (
+                        t_patch[check_region > 0] >= 0.32
+                    )
+                    if float(support.mean()) < 0.14:
+                        inner = (((e_patch >= 0.25) | (t_patch >= 0.38)).astype(np.uint8)) * 255
+                        inner = cv2.dilate(inner, np.ones((7, 7), np.uint8), iterations=1)
+                        inner = cv2.bitwise_and(inner, local_mask)
+                        sub_cnts, _ = cv2.findContours(
+                            inner, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
                         )
-                        if float(support.mean()) < 0.14:
-                            inner = (((e_patch >= 0.25) | (t_patch >= 0.38)).astype(np.uint8)) * 255
-                            inner = cv2.dilate(inner, np.ones((7, 7), np.uint8), iterations=1)
-                            inner = cv2.bitwise_and(inner, local_mask)
-                            sub_cnts, _ = cv2.findContours(
-                                inner, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                            )
-                            for sc in sub_cnts:
-                                _append_contour(sc + offset)
-                            continue
+                        for sc in sub_cnts:
+                            _append_contour(sc + offset)
+                        continue
 
             _append_contour(cnt)
 
